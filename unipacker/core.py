@@ -156,6 +156,13 @@ class UnpackerEngine(object):
         self.disassembler = Cs(CS_ARCH_X86, CS_MODE_32)
         self.disassembler.detail = True
 
+        # SEH dispatch state (see hook_mem_invalid / _seh_dispatch)
+        self._seh_trampoline = None
+        self._seh_saved_esp = None
+        self._seh_fault_eip = None
+        self._seh_pending_handler = None
+        self._seh_pending_esp = None
+
         self.init_uc()
 
     def register_client(self, client):
@@ -201,6 +208,10 @@ class UnpackerEngine(object):
         return pe.OPTIONAL_HEADER.AddressOfEntryPoint + pe.OPTIONAL_HEADER.ImageBase
 
     def hook_code(self, uc, address, size, user_data):
+        if self._seh_trampoline is not None and address == self._seh_trampoline:
+            self._seh_finish_dispatch(uc)
+            return
+
         self.update_address(address)
         self.emulator_event.wait()
 
@@ -286,11 +297,123 @@ class UnpackerEngine(object):
             self.pause()
 
     def hook_mem_invalid(self, uc, access, address, size, value, user_data):
+        if access in (UC_MEM_WRITE_UNMAPPED, UC_MEM_READ_UNMAPPED) and self._seh_dispatch(uc, access, address):
+            # A handler was found and is queued to run (self._seh_pending_handler). Returning True
+            # here would ask Unicorn to retry the very same faulting instruction in place, as if the
+            # access had now succeeded -- it does not let a hook redirect execution elsewhere by
+            # changing EIP/ESP. So: fall through and let the UcError unwind out of emu_start as
+            # usual (skip the generic "give up" report below) -- the retry loop in emu() is what
+            # actually starts a fresh emu_start at the handler once that exception is caught.
+            return
         for access_name, val in unicorn_const.__dict__.items():
             if val == access and "UC_MEM" in access_name:
                 print(f"Invalid memory access {access_name}, addr: 0x{address:02x}")
                 self.uc.emu_stop()
                 return
+
+    # --- Minimal x86 SEH (Structured Exception Handling) dispatch -----------------------------------------
+    #
+    # Some packers (PECompact in particular; see https://github.com/unipacker/unipacker/issues/1) deliberately
+    # trigger a CPU exception (e.g. a write to address 0) as an anti-disassembly/anti-debugging trick, then rely
+    # on their own registered SEH handler -- found by walking the thread's exception-registration chain off
+    # fs:[0] -- to patch the faulting code in place (commonly with a self-modifying jmp) before resuming.
+    # A linear/static disassembler, and this engine's previous behaviour of simply aborting on any unmapped
+    # access, both fail identically here: neither ever reaches the handler, so the patch never happens and
+    # execution either reads garbage or stops outright.
+    #
+    # This implements just enough of the real mechanism to cover that case: locate the first handler on the
+    # chain, build a real (not fully populated -- see CONTEXT note below) EXCEPTION_RECORD and CONTEXT in a
+    # scratch area, point ESP/EIP at the handler with a synthetic return address, and let the handler run as
+    # ordinary emulated code. When it returns, its disposition (EAX: 0 = ExceptionContinueExecution, else =
+    # ExceptionContinueSearch) decides whether we resume at the original faulting instruction (its own memory
+    # writes, including any self-patch, have already taken effect by then) or give up as before.
+    #
+    # Known limitations (deliberately not pursued further -- see the linked issue before extending this):
+    #   - Only the first handler on the chain is tried. ExceptionContinueSearch does not walk to the next one.
+    #   - CONTEXT is populated with the live general-purpose registers and EFLAGS only; the floating-point/SSE
+    #     area and debug registers are left zeroed. A handler that reads those will not see realistic values.
+    #   - Re-entrant faults (an exception while already dispatching one) are not handled and fall back to the
+    #     previous abort-and-report behaviour.
+    SEH_CONTEXT_SIZE = 0x2CC  # sizeof(CONTEXT) for i386
+
+    def _seh_scratch_addrs(self):
+        # Lazily carved out of the already-mapped TEB region (TEB_BASE.. +0x5000), which has headroom past the
+        # TEB/PEB structures this engine already writes there. Avoids an extra mem_map call.
+        exc_record = self.TEB_BASE + 0x3000
+        context = exc_record + 0x20
+        trampoline = context + self.SEH_CONTEXT_SIZE
+        return exc_record, context, trampoline
+
+    def _seh_dispatch(self, uc, access, fault_address):
+        if self._seh_trampoline is not None:
+            return False  # already dispatching one; don't re-enter
+
+        fs_base = self.TEB_BASE
+        exc_list_head = struct.unpack("<I", uc.mem_read(fs_base, 4))[0]
+        if exc_list_head in (0, 0xFFFFFFFF):
+            return False  # end of chain / nothing registered -> behave as before
+
+        next_ptr, handler_addr = struct.unpack("<II", uc.mem_read(exc_list_head, 8))
+
+        fault_eip = uc.reg_read(UC_X86_REG_EIP)
+        exc_record_addr, context_addr, trampoline_addr = self._seh_scratch_addrs()
+
+        access_code = 1 if access == UC_MEM_WRITE_UNMAPPED else 0
+        uc.mem_write(exc_record_addr, struct.pack(
+            "<IIIIIII",
+            0xC0000005,     # ExceptionCode: STATUS_ACCESS_VIOLATION
+            0,              # ExceptionFlags
+            0,              # ExceptionRecord (no nested record)
+            fault_eip,      # ExceptionAddress
+            2,              # NumberParameters
+            access_code,    # ExceptionInformation[0]: 0=read, 1=write
+            fault_address,  # ExceptionInformation[1]: the address that couldn't be accessed
+        ))
+
+        context = bytearray(self.SEH_CONTEXT_SIZE)
+        context[0:4] = struct.pack("<I", 0x10007)  # CONTEXT_FULL (CONTROL|INTEGER|SEGMENTS)
+        gpr = {
+            160: UC_X86_REG_EDI, 164: UC_X86_REG_ESI, 168: UC_X86_REG_EBX, 172: UC_X86_REG_EDX,
+            176: UC_X86_REG_ECX, 180: UC_X86_REG_EAX, 184: UC_X86_REG_EBP,
+        }
+        for off, reg in gpr.items():
+            context[off:off + 4] = struct.pack("<I", uc.reg_read(reg))
+        context[188:192] = struct.pack("<I", fault_eip)                       # Eip
+        context[196:200] = struct.pack("<I", uc.reg_read(UC_X86_REG_EFLAGS))  # EFlags
+        context[200:204] = struct.pack("<I", uc.reg_read(UC_X86_REG_ESP))     # Esp
+        uc.mem_write(context_addr, bytes(context))
+
+        old_esp = uc.reg_read(UC_X86_REG_ESP)
+        new_esp = old_esp - 0x14
+        uc.mem_write(new_esp, struct.pack(
+            "<IIIII", trampoline_addr, exc_record_addr, exc_list_head, context_addr, 0
+        ))
+
+        self._seh_saved_esp = old_esp
+        self._seh_fault_eip = fault_eip
+        self._seh_trampoline = trampoline_addr
+
+        # EIP/ESP are deliberately NOT written here -- see hook_mem_invalid and emu()'s retry loop.
+        self._seh_pending_handler = handler_addr
+        self._seh_pending_esp = new_esp
+        return True
+
+    def _seh_finish_dispatch(self, uc):
+        disposition = uc.reg_read(UC_X86_REG_EAX)
+        fault_eip = self._seh_fault_eip
+        self._seh_trampoline = None
+        self._seh_fault_eip = None
+        if disposition == 0:  # ExceptionContinueExecution
+            uc.reg_write(UC_X86_REG_ESP, self._seh_saved_esp)
+            uc.reg_write(UC_X86_REG_EIP, fault_eip)
+        else:
+            # ExceptionContinueSearch (or anything else): no further handler is walked in this
+            # minimal implementation (see the class-level note). Report it the same way an
+            # un-dispatchable fault always has.
+            print(f"{Fore.LIGHTRED_EX}SEH handler returned ExceptionContinueSearch "
+                  f"(0x{disposition:02x}) for fault at 0x{fault_eip:02x} -- no further handler is "
+                  f"tried; stopping.{Fore.RESET}")
+            self.uc.emu_stop()
 
     def emu(self):
         try:
@@ -304,7 +427,26 @@ class UnpackerEngine(object):
                 print(f"Emulation starting. Bounds: "
                       f"from {hex(self.sample.unpacker.startaddr)} to {hex(self.sample.unpacker.endaddr)}")
             # Start emulation from self.sample.unpacker.startaddr
-            self.uc.emu_start(self.sample.unpacker.startaddr, sys.maxsize)
+            start = self.sample.unpacker.startaddr
+            while True:
+                try:
+                    self.uc.emu_start(start, sys.maxsize)
+                    break
+                except UcError as e:
+                    if self._seh_pending_handler is None:
+                        raise
+                    # A packer-installed SEH handler is ready to run (see _seh_dispatch): emu_start
+                    # itself can't be redirected mid-fault (an UNMAPPED-access hook's register writes
+                    # are not honoured by the underlying engine on this path), so we let the exception
+                    # unwind out of emu_start and simply start a fresh one at the handler instead.
+                    # All guest memory/register state is preserved across the two emu_start calls.
+                    handler_addr = self._seh_pending_handler
+                    handler_esp = self._seh_pending_esp
+                    self._seh_pending_handler = None
+                    self._seh_pending_esp = None
+                    self.uc.reg_write(UC_X86_REG_ESP, handler_esp)
+                    self.uc.reg_write(UC_X86_REG_EIP, handler_addr)
+                    start = handler_addr
         except UcError as e:
             print(f"Error: {e}")
         finally:
@@ -415,7 +557,11 @@ class UnpackerEngine(object):
         self.sample.BASE_ADDR = pe.OPTIONAL_HEADER.ImageBase  # 0x400000
         self.sample.unpacker.BASE_ADDR = self.sample.BASE_ADDR
         self.sample.virtualmemorysize = self.getVirtualMemorySize()
-        self.STACK_ADDR = 0x0
+        # Leave the first page genuinely unmapped, matching real Windows' NULL-page guard -- some packers
+        # deliberately write/read through a NULL pointer as an SEH-based anti-disassembly trick (see
+        # hook_mem_invalid/_seh_dispatch) and rely on that access actually faulting. With the stack starting
+        # at address 0, such a write used to silently succeed into stack memory instead.
+        self.STACK_ADDR = 0x1000
         self.STACK_SIZE = 1024 * 1024
         STACK_START = self.STACK_ADDR + self.STACK_SIZE
         # self.sample.unpacker.secs += [{"name": "stack", "vaddr": self.STACK_ADDR, "vsize": self.STACK_SIZE}]
